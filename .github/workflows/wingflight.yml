@@ -1,0 +1,148 @@
+name: WingFlight SITL
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+  schedule:
+    - cron: '27 6 * * *'
+permissions:
+  contents: read
+concurrency: wingflight-sitl
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.rf.outputs.sha }}
+      version: ${{ steps.rf.outputs.version }}
+      build: ${{ steps.rf.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: WingFlight/wingflight-firmware
+          persist-credentials: false
+      - id: rf
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          header=src/main/build/version.h
+          version=$(for key in MAJOR MINOR PATCH_LEVEL; do
+            awk -v k="FC_VERSION_$key" '$1=="#define" && $2==k {print $3}' "$header"
+          done | paste -sd.)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && curl -fsS https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/firmware/wingflight/manifest.json | jq -e --arg sha "$sha" '.commit==$sha'; then
+            exit 0
+          fi
+          echo build=yes >> "$GITHUB_OUTPUT"
+      - name: Archive corresponding source
+        if: steps.rf.outputs.build == 'yes'
+        run: git archive --format=tar.gz -o wingflight-source-${{ steps.rf.outputs.version }}.tar.gz HEAD
+      - uses: actions/upload-artifact@v4
+        if: steps.rf.outputs.build == 'yes'
+        with:
+          name: wf-source
+          path: wingflight-source-*.tar.gz
+  build:
+    needs: source
+    if: needs.source.outputs.build == 'yes'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, platform: linux-x64}
+          - {os: windows-2025, platform: windows-x64}
+          - {os: macos-15, platform: macos-arm64}
+    runs-on: ${{ matrix.os }}
+    env:
+      NAME: drc_wf_sitl-${{ matrix.platform }}-WingFlight-${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: WingFlight/wingflight-firmware
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: MSYS
+          install: make curl unzip git
+      - if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          make mingw_sdk_install
+          make -j3 TARGET=SITL
+      - if: runner.os != 'Windows'
+        run: make -j3 TARGET=SITL
+      - name: Test and package native firmware
+        shell: bash
+        run: |
+          exe=obj/main/wingflight_SITL.elf
+          python src/utils/sitl-smoke-test.py "$exe"
+          mkdir stage
+          git rev-parse HEAD > stage/BUILD_COMMIT.txt
+          echo 'WingFlight ${{ needs.source.outputs.version }}' > stage/VERSION.txt
+          cp LICENSE* stage/
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "$exe" "stage/$NAME.exe"
+            python -m zipfile -c "$NAME.zip" stage/*
+          else
+            cp "$exe" "stage/$NAME"
+            chmod +x "stage/$NAME"
+            tar czf "$NAME.tar.gz" -C stage .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf-${{ matrix.platform }}-${{ needs.source.outputs.version }}
+          path: drc_wf_sitl-*
+          if-no-files-found: error
+  publish:
+    needs: [source, build]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf-*
+          merge-multiple: true
+      - name: Create versioned manifest and checksums
+        shell: python
+        run: |
+          import hashlib,json,pathlib
+          v='${{ needs.source.outputs.version }}'
+          sha='${{ needs.source.outputs.sha }}'
+          prefix=f'firmware/wingflight/{v}/{sha}/${{ github.run_id }}-${{ github.run_attempt }}/'
+          files={}
+          for target in ['windows-x64','macos-arm64','linux-x64','source']:
+              ext='zip' if target=='windows-x64' else 'tar.gz'
+              name=f'wingflight-source-{v}.tar.gz' if target=='source' else f'drc_wf_sitl-{target}-WingFlight-{v}.{ext}'
+              p=pathlib.Path(name)
+              digest=hashlib.sha256(p.read_bytes()).hexdigest()
+              pathlib.Path(name+'.sha256').write_text(f'{digest}  {name}\n')
+              files[target]=dict(url='https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/'+prefix+name,sha256=digest,size=p.stat().st_size)
+          pathlib.Path('manifest.json').write_text(json.dumps(dict(schema=1,commit=sha,versions=[dict(version=v,label='WingFlight '+v,platforms=files)]),indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distribution-WingFlight-${{ needs.source.outputs.version }}
+          path: |
+            *.sha256
+            manifest.json
+      - name: Upload and verify before updating WingFlight manifest
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          : "${AWS_ACCESS_KEY_ID:?Missing R2_ACCESS_KEY_ID}" "${AWS_SECRET_ACCESS_KEY:?Missing R2_SECRET_ACCESS_KEY}"
+          root=s3://drc-releases/firmware/wingflight
+          dest=$root/${{ needs.source.outputs.version }}/${{ needs.source.outputs.sha }}/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
+          r2() { aws --endpoint-url https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com s3 cp "$@"; }
+          for file in *.zip *.tar.gz *.sha256 manifest.json; do
+            r2 "$file" "$dest/$file"
+            r2 "$dest/$file" - | cmp "$file" -
+          done
+          r2 manifest.json "$root/manifest.json" --cache-control no-cache
+          r2 "$root/manifest.json" - | cmp manifest.json -
