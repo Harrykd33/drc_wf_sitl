@@ -8,7 +8,9 @@ on:
     - cron: '27 6 * * *'
 permissions:
   contents: read
-concurrency: wingflight-sitl
+concurrency:
+  group: wingflight-sitl
+  cancel-in-progress: true
 jobs:
   source:
     runs-on: ubuntu-latest
@@ -17,7 +19,7 @@ jobs:
       version: ${{ steps.rf.outputs.version }}
       build: ${{ steps.rf.outputs.build }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: WingFlight/wingflight-firmware
           persist-credentials: false
@@ -38,7 +40,7 @@ jobs:
       - name: Archive corresponding source
         if: steps.rf.outputs.build == 'yes'
         run: git archive --format=tar.gz -o wingflight-source-${{ steps.rf.outputs.version }}.tar.gz HEAD
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: steps.rf.outputs.build == 'yes'
         with:
           name: wf-source
@@ -52,17 +54,17 @@ jobs:
         include:
           - {os: ubuntu-24.04, platform: linux-x64}
           - {os: windows-2025, platform: windows-x64}
-          - {os: macos-15, platform: macos-arm64}
+          - {os: macos-latest, platform: macos-arm64}
     runs-on: ${{ matrix.os }}
     env:
       NAME: drc_wf_sitl-${{ matrix.platform }}-WingFlight-${{ needs.source.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: WingFlight/wingflight-firmware
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - uses: msys2/setup-msys2@v2
@@ -75,7 +77,15 @@ jobs:
         run: |
           make mingw_sdk_install
           make -j3 TARGET=SITL
-      - if: runner.os != 'Windows'
+      - if: runner.os == 'macOS'
+        name: Build Mach-O SITL with Apple Clang
+        run: |
+          sed -i '' 's/section("\.dmaram_bss"), //g;s/section("\.dmaram_data"), //g' src/main/target/common_pre.h
+          sed -i '' 's/__attribute__((packed)) clivalue_t;/clivalue_t;/' src/main/cli/settings.h
+          sed -i '' 's/used, aligned(4)/used, aligned(8)/g' src/main/pg/pg.h
+          git diff > macos.patch
+          make -j3 TARGET=SITL CROSS_CC=clang OPTIMISATION_BASE= LTO_FLAGS= LD_FLAGS="-lm -lpthread" EXTRA_FLAGS="-Wno-error -Wno-unknown-warning-option -Wno-incompatible-pointer-types -Wno-int-conversion"
+      - if: runner.os == 'Linux'
         run: make -j3 TARGET=SITL
       - name: Test and package native firmware
         shell: bash
@@ -86,6 +96,7 @@ jobs:
           git rev-parse HEAD > stage/BUILD_COMMIT.txt
           echo 'WingFlight ${{ needs.source.outputs.version }}' > stage/VERSION.txt
           cp LICENSE* stage/
+          if [[ -f macos.patch ]]; then cp macos.patch stage/; fi
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp "$exe" "stage/$NAME.exe"
             python -m zipfile -c "$NAME.zip" stage/*
@@ -94,7 +105,7 @@ jobs:
             chmod +x "stage/$NAME"
             tar czf "$NAME.tar.gz" -C stage .
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wf-${{ matrix.platform }}-${{ needs.source.outputs.version }}
           path: drc_wf_sitl-*
@@ -104,7 +115,7 @@ jobs:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: wf-*
           merge-multiple: true
@@ -124,7 +135,7 @@ jobs:
               pathlib.Path(name+'.sha256').write_text(f'{digest}  {name}\n')
               files[target]=dict(url='https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/'+prefix+name,sha256=digest,size=p.stat().st_size)
           pathlib.Path('manifest.json').write_text(json.dumps(dict(schema=1,commit=sha,versions=[dict(version=v,label='WingFlight '+v,platforms=files)]),indent=2))
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: distribution-WingFlight-${{ needs.source.outputs.version }}
           path: |
