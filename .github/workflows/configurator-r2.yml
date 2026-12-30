@@ -59,14 +59,16 @@ jobs:
           npm install -g pnpm@10
           make init
           SEMVER="$VERSION" make version
+          mkdir saved
           for spec in win:x86_64 linux:x86_64 osx:arm64; do
             pnpm gulp app --platform "${spec%:*}" --arch "${spec#*:}"
+            mv app/* saved/
           done
           mkdir -p out
-          (cd app/win_x86_64 && zip -qr ../../out/windows-x64.zip .)
-          (cd app/linux_x86_64 && zip -qr ../../out/linux-x64.zip .)
-          tar -C app/osx_arm64 -czf out/macos-arm64.tar.gz wingflight-configurator.app
-          cp LICENSE* out/
+          (cd saved/win_x86_64 && zip -qr ../../out/windows-x64.zip .)
+          (cd saved/linux_x86_64 && zip -qr ../../out/linux-x64.zip .)
+          tar -C saved/osx_arm64 -czf out/macos-arm64.tar.gz wingflight-configurator.app
+          ls -lah out/
 
       - uses: actions/upload-artifact@v6
         with:
@@ -91,7 +93,7 @@ jobs:
         run: |
           pip install -q boto3
           python - <<'PY'
-          import os,hashlib,json,zipfile,boto3,urllib.request,pathlib,tarfile
+          import subprocess,os,hashlib,json,zipfile,boto3,urllib.request,pathlib,tarfile
           from botocore.exceptions import ClientError
           c=boto3.client("s3",endpoint_url="https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com",region_name="auto")
           bucket="drc-releases"
@@ -115,7 +117,8 @@ jobs:
               print(path,exe,flush=True)
               c.upload_file(str(file),bucket,"configurator/"+path)
               url=base+"/"+path
-              assert hashlib.sha256(urllib.request.urlopen(url,timeout=120).read()).hexdigest()==digest
+              subprocess.run(["curl","-fsSL","--retry","3",url,"-o","verified"],check=True)
+              assert hashlib.sha256(pathlib.Path("verified").read_bytes()).hexdigest()==digest
               item["platforms"][target]=dict(url=url,exe=exe,version=v,sha256=digest,format=ext)
           key="configurator/manifest.json"
           for i in range(4):
